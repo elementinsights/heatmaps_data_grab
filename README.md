@@ -47,7 +47,7 @@ cat ~/.ssh/id_ed25519.pub
 
 **First login from your Mac:**
 ```bash
-ssh root@DROPLET_IP
+ssh root@159.65.98.152
 # Type 'yes' if asked to trust the fingerprint
 ```
 
@@ -91,7 +91,7 @@ apt install -y python3 python3-venv python3-pip git
 Log out and log back in as **crypto**:
 ```bash
 exit
-ssh crypto@DROPLET_IP
+ssh crypto@159.65.98.152
 ```
 
 > **ELI5**: We don’t run apps as `root` (super admin) because bumping into furniture
@@ -110,12 +110,12 @@ mkdir -p /home/crypto/heatmap_raw_data
 
 **Option A: rsync (recommended, faster updates)**
 ```bash
-rsync -avz --progress   --exclude 'venv' --exclude '.gitignore' --exclude '__pycache__' --exclude '.git'   ./ crypto@DROPLET_IP:/home/crypto/heatmap_raw_data/
+rsync -avz --progress   --exclude 'venv' --exclude '.gitignore' --exclude '__pycache__' --exclude '.git'   ./ crypto@159.65.98.152:/home/crypto/heatmap_raw_data/
 ```
 
 **Option B: scp (simple)**
 ```bash
-scp -r . crypto@DROPLET_IP:/home/crypto/heatmap_raw_data/
+scp -r . crypto@159.65.98.152:/home/crypto/heatmap_raw_data/
 ```
 
 > **ELI5**: `rsync` is a smart copier that only sends changes next time.
@@ -267,8 +267,8 @@ sudo ufw allow 8000/tcp
 
 From your project folder on your Mac:
 ```bash
-rsync -avz --exclude 'venv' --exclude '__pycache__' --exclude '.git'   ./ crypto@DROPLET_IP:/home/crypto/heatmap_raw_data/
-ssh crypto@DROPLET_IP "sudo systemctl restart heatmap_raw_data"
+rsync -avz --exclude 'venv' --exclude '__pycache__' --exclude '.git'   ./ crypto@159.65.98.152:/home/crypto/heatmap_raw_data/
+ssh crypto@159.65.98.152 "sudo systemctl restart heatmap_raw_data"
 ```
 
 ---
