@@ -110,7 +110,7 @@ mkdir -p /home/crypto/heatmap_raw_data
 
 **Option A: rsync (recommended, faster updates)**
 ```bash
-rsync -avz --progress   --exclude 'venv' --exclude '__pycache__' --exclude '.git'   ./ crypto@DROPLET_IP:/home/crypto/heatmap_raw_data/
+rsync -avz --progress   --exclude 'venv' --exclude '.gitignore' --exclude '__pycache__' --exclude '.git'   ./ crypto@DROPLET_IP:/home/crypto/heatmap_raw_data/
 ```
 
 **Option B: scp (simple)**

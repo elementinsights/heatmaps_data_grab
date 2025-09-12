@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Coinglass Model-2 heatmap monitor
+Coinglass Model-2 heatmap monitor — SNAPSHOT MODE
 (Wide rows; one spreadsheet per coin; Imb + AboveUSD + BelowUSD per (TF × window)).
 
 - One row per minute per coin: [Date, Time, Price, (Imb/Above/Below for each TF×window)...]
+- Uses ONLY the *latest time slice* (max x_index) from liquidation_leverage_data.
 - Creates headers on first run; uses append_rows (no huge pre-allocation).
 - One Google Sheets append per coin per loop.
 
@@ -13,6 +14,7 @@ ENV expected:
   GOOGLE_SHEETS_ID_BTC
   GOOGLE_SHEETS_ID_ETH
   GOOGLE_SHEETS_ID_SOL
+  GOOGLE_SHEETS_ID_XRP
   (optional) GOOGLE_SHEETS_TAB   # default "Data"
 
 Requirements:
@@ -34,11 +36,14 @@ API_HOST = "https://open-api-v4.coinglass.com"
 COIN_ENDPOINT = "/api/futures/liquidation/aggregated-heatmap/model2"
 PAIR_ENDPOINT = "/api/futures/liquidation/heatmap/model2"
 
-WATCH_COINS = ["BTC", "ETH"]
+WATCH_COINS = ["BTC", "ETH", "SOL", "XRP"]
 TIMEFRAMES  = ["12h", "24h", "72h", "7d"]  # extend as needed
 
-# Lean default windows for scalability; override with --windows
+# Windows to compute (you can override via --windows or --window)
 DEFAULT_WINDOW_PCTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20]
+
+# Snapshot cell filter (ignore tiny cells in the latest column). Set to 0 to disable.
+SNAPSHOT_MIN_CELL_USD = float(os.getenv("SNAPSHOT_MIN_CELL_USD", "0"))
 
 PER_REQUEST_PAUSE   = 0.5   # seconds between API calls (politeness)
 DEFAULT_INTERVAL_S  = 60    # seconds between loops
@@ -86,6 +91,7 @@ def _sheet_id_for_coin(coin: str) -> str:
         "BTC": "GOOGLE_SHEETS_ID_BTC",
         "ETH": "GOOGLE_SHEETS_ID_ETH",
         "SOL": "GOOGLE_SHEETS_ID_SOL",
+        "XRP": "GOOGLE_SHEETS_ID_XRP",
     }
     var = env_map.get(coin.upper())
     sid = os.getenv(var or "")
@@ -101,7 +107,6 @@ def _open_ws_for_coin(coin: str):
     try:
         ws = sh.worksheet(tab)
     except Exception:
-        # Create a very small grid to avoid massive pre-allocation (cell limit)
         ws = sh.add_worksheet(title=tab, rows=2, cols=len(SHEET_HEADERS))
     # Ensure headers on row 1
     values = ws.get_values(f"A{HEADER_ROW}:ZZ{HEADER_ROW}")
@@ -112,7 +117,6 @@ def _open_ws_for_coin(coin: str):
 
 def append_row_for_coin(coin: str, row_values: list):
     ws = _open_ws_for_coin(coin)
-    # Append grows the sheet safely without pre-allocating millions of cells
     ws.append_rows([row_values], value_input_option="RAW")
 
 # ========== API / Computation Helpers ==========
@@ -135,7 +139,7 @@ def timeframe_variants(tf: str):
         if n % 24 == 0:
             d = n // 24
             variants |= {f"{d}d", f"{d}day", f"{d} days"}
-    # Add common aliases actually seen in API/UI
+    # Common aliases
     order = ["12h","24h","72h","7d","1d","3d","12hour","24hour","72hour",
              "12 hours","24 hours","72 hours","7day","7 day","1day","3day"]
     return [v for v in order if v in variants]
@@ -196,24 +200,50 @@ def last_close(price_candles):
         raise RuntimeError("price_candlesticks missing/short")
     return float(price_candles[-1][4])
 
-def aggregate_totals_by_level(y_axis, triples):
+# -------- SNAPSHOT aggregation (LATEST TIME SLICE ONLY) --------
+def aggregate_totals_by_level_snapshot(y_axis, triples, min_cell_usd: float = 0.0):
+    """
+    Use ONLY the latest time slice (max x_index) and sum *magnitudes* per y-level.
+    min_cell_usd: ignore tiny cells in the snapshot (0 disables).
+    Returns list[(level_price, total_usd_for_that_level)].
+    """
+    # Build price levels
     levels = []
     for v in (y_axis or []):
         try:
             levels.append(float(v))
         except Exception:
             levels.append(float("nan"))
+    if not levels:
+        return []
+
+    # Find latest x_index present
+    latest_x = None
+    for row in (triples or []):
+        if isinstance(row, (list, tuple)) and len(row) >= 3:
+            try:
+                x = int(row[0])
+                latest_x = x if latest_x is None else max(latest_x, x)
+            except Exception:
+                continue
+    if latest_x is None:
+        return []
+
+    # Sum only cells from that latest x_index
     sums = defaultdict(float)
     for row in (triples or []):
         if not isinstance(row, (list, tuple)) or len(row) < 3:
             continue
-        _, yi, amt = row[:3]
+        x, yi, amt = row[:3]
         try:
-            yi = int(yi); amt = float(amt)
+            x = int(x); yi = int(yi); amt = float(amt)
         except Exception:
             continue
-        if 0 <= yi < len(levels) and math.isfinite(amt):
-            sums[yi] += amt
+        if x == latest_x and 0 <= yi < len(levels) and math.isfinite(amt):
+            mag = abs(amt)
+            if mag >= float(min_cell_usd):
+                sums[yi] += mag
+
     return [(lvl, sums.get(i, 0.0)) for i, lvl in enumerate(levels) if math.isfinite(lvl)]
 
 def split_window(levels, price, pct):
@@ -224,7 +254,7 @@ def split_window(levels, price, pct):
     return below, above
 
 def calc_window_metrics(levels, price, pct):
-    """Return (imbalance, ta, tb) for window pct."""
+    """Return (imbalance, ta, tb) for window pct, snapshot mode."""
     below, above = split_window(levels, price, pct)
     tb = sum(amt for _, amt in below)
     ta = sum(amt for _, amt in above)
@@ -240,8 +270,7 @@ def run_once(windows):
 
     for coin in WATCH_COINS:
         price_snapshot = None
-        # store metrics by header key
-        vals = {}
+        vals = {}  # store metrics by header key
 
         for tf in TIMEFRAMES:
             try:
@@ -249,9 +278,12 @@ def run_once(windows):
                 time.sleep(PER_REQUEST_PAUSE)
                 if price_snapshot is None:
                     price_snapshot = last_close(data.get("price_candlesticks", []))
-                levels = aggregate_totals_by_level(
+
+                # --- SNAPSHOT aggregation: latest x_index only ---
+                levels = aggregate_totals_by_level_snapshot(
                     data.get("y_axis", []),
-                    data.get("liquidation_leverage_data", [])
+                    data.get("liquidation_leverage_data", []),
+                    min_cell_usd=SNAPSHOT_MIN_CELL_USD
                 )
             except Exception as e:
                 print(f"{date_str} {time_str} | {coin:<5} {tf:<4} | FETCH ERROR: {e}", flush=True)
@@ -310,7 +342,7 @@ def rebuild_headers_if_needed(windows, timeframes):
     SHEET_HEADERS = build_headers(windows, timeframes)
 
 def main():
-    ap = argparse.ArgumentParser(description="Coinglass Model-2 monitor (wide rows; per-coin Sheets; Imb+Above+Below)")
+    ap = argparse.ArgumentParser(description="Coinglass Model-2 monitor (SNAPSHOT; wide rows; per-coin Sheets; Imb+Above+Below)")
     ap.add_argument("--windows", type=str, help='comma-separated windows (e.g., "1,2,3,4,5,6,8,10,12,15")')
     ap.add_argument("--window", type=float, help="single window percent")
     ap.add_argument("--interval", type=int, default=DEFAULT_INTERVAL_S, help="seconds between checks")
@@ -319,7 +351,7 @@ def main():
     windows = parse_windows(args)
     rebuild_headers_if_needed(windows, TIMEFRAMES)
 
-    print("=== Coinglass Model-2 (wide rows; Imb+Above+Below; one sheet per coin) ===", flush=True)
+    print("=== Coinglass Model-2 (SNAPSHOT; wide rows; Imb+Above+Below; one sheet per coin) ===", flush=True)
     print(f"Coins: {', '.join(WATCH_COINS)} | TFs: {', '.join(TIMEFRAMES)} | Windows: " +
           ", ".join(f"±{int(w)}%" for w in windows), flush=True)
     print(f"Columns: {len(SHEET_HEADERS)} (e.g., {', '.join(SHEET_HEADERS[:9])} ... {', '.join(SHEET_HEADERS[-9:])})", flush=True)
